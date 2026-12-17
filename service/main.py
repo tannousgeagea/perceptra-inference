@@ -52,6 +52,8 @@ def create_app(config: InferenceConfig | None = None) -> FastAPI:
         max_models=cfg.runtime.max_loaded_models,
         device=cfg.runtime.device,
         precision=cfg.runtime.precision,
+        allowed_hosts=cfg.server.model_url_allowed_hosts,
+        max_model_bytes=cfg.server.max_model_size_mb * 1024 * 1024,
     )
 
     app.include_router(router, prefix="/v1")
@@ -67,6 +69,12 @@ def create_app(config: InferenceConfig | None = None) -> FastAPI:
             cfg.runtime.precision,
             cfg.runtime.max_loaded_models,
         )
+        if not cfg.server.api_keys and cfg.server.allow_anonymous:
+            logger.warning("No API keys and INFERENCE_SERVER_ALLOW_ANONYMOUS is on: anyone who can connect "
+                           "may load models and run inference")
+        elif not cfg.server.api_keys:
+            logger.error("No API keys configured: requests are answered 503. Set INFERENCE_SERVER_API_KEYS "
+                         "(or INFERENCE_SERVER_ALLOW_ANONYMOUS=true on a closed network)")
 
         # Optionally pre-load models from env: INFERENCE_PRELOAD_MODELS=version_id:url:task:cls1,cls2|...
         preload = os.getenv("INFERENCE_PRELOAD_MODELS", "").strip()
@@ -79,7 +87,8 @@ def create_app(config: InferenceConfig | None = None) -> FastAPI:
                 task = parts[2] if len(parts) > 2 else "object-detection"
                 class_names = parts[3].split(",") if len(parts) > 3 else []
                 try:
-                    app.state.registry.load_model(version_id, storage_url, task, class_names)
+                    # Written by the operator, so the host is theirs to name
+                    app.state.registry.load_model(version_id, storage_url, task, class_names, trusted=True)
                     logger.info("Pre-loaded model: %s", version_id)
                 except Exception:
                     logger.exception("Failed to pre-load model: %s", version_id)
