@@ -1,6 +1,7 @@
 """API route handlers for perceptra-inference."""
 
 import logging
+import secrets
 import time
 from typing import Optional
 
@@ -32,14 +33,23 @@ async def get_registry(request: Request):
 
 
 async def verify_api_key(request: Request) -> None:
+    """Every route but the health check. No keys configured: refused, unless anonymous use was switched on."""
     config = request.app.state.config
-    if not config.server.api_keys:
-        return
+    keys = config.server.api_keys
+    if isinstance(keys, str):  # never a substring test
+        keys = [k.strip() for k in keys.split(",") if k.strip()]
+    if not keys:
+        if config.server.allow_anonymous:
+            return
+        raise HTTPException(
+            status_code=503,
+            detail="No API keys are configured for this service (INFERENCE_SERVER_API_KEYS).",
+        )
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing Bearer token")
-    token = auth_header[len("Bearer "):]
-    if token not in config.server.api_keys:
+    token = auth_header[len("Bearer "):].encode()
+    if not any(secrets.compare_digest(token, key.encode()) for key in keys):
         raise HTTPException(status_code=403, detail="Invalid API key")
 
 
@@ -77,9 +87,10 @@ async def load_model(body: LoadModelRequest, registry=Depends(get_registry)):
         )
     except ModelLoadError as e:
         raise HTTPException(status_code=422, detail=str(e))
-    except Exception as e:
+    except Exception:
+        # The reason stays in the log: it can quote what was at the other end of the address.
         logger.exception("Unexpected error loading model %s", body.version_id)
-        raise HTTPException(status_code=500, detail=f"Failed to load model: {e}")
+        raise HTTPException(status_code=500, detail="Failed to load model.")
 
     return {"version_id": body.version_id, "status": "loaded"}
 
@@ -100,18 +111,27 @@ async def unload_model(version_id: str, registry=Depends(get_registry)):
 # Inference
 # ---------------------------------------------------------------------------
 
-@router.post("/infer/{model_version_id}", response_model=DetectionResult, tags=["inference"])
+@router.post(
+    "/infer/{model_version_id}",
+    response_model=DetectionResult,
+    tags=["inference"],
+    dependencies=[Depends(verify_api_key)],
+)
 async def infer(
     model_version_id: str,
     file: UploadFile = File(...),
     confidence_threshold: Optional[float] = Query(0.25, ge=0.0, le=1.0),
     max_detections: Optional[int] = Query(100, ge=1, le=1000),
     registry=Depends(get_registry),
+    request: Request = None,
 ):
     """Run object detection on an uploaded image using the specified model version."""
-    raw_bytes = await file.read()
+    limit = request.app.state.config.server.max_image_size_mb * 1024 * 1024
+    raw_bytes = await file.read(limit + 1)
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Empty file upload")
+    if len(raw_bytes) > limit:
+        raise HTTPException(status_code=413, detail="Image is larger than this service accepts")
 
     try:
         image = load_image(raw_bytes)
